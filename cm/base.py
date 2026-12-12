@@ -41,7 +41,7 @@ animationExportAmount = [
 
 
 class M3ExportOptions(bpy.types.PropertyGroup):
-    path: bpy.props.StringProperty(name="path", default="ExportedModel.m3", options=set())
+    path: bpy.props.StringProperty(name="path", subtype="FILE_PATH", default="ExportedModel.m3", options=set())
     modlVersion: bpy.props.EnumProperty(name="M3 Version", default=ExportM3ContainerVersion.V26, items=ExportContainerM3VersionList, options=set())
     animationExportAmount: bpy.props.EnumProperty(name="Animations", default=shared.exportAmountAllAnimations, items=animationExportAmount, options=set())
 
@@ -155,8 +155,8 @@ def handleContentPresetChange(options, context: bpy.types.Context):
 
 
 class M3ImportOptions(bpy.types.PropertyGroup):
-    path: bpy.props.StringProperty(name="path", default="", options=set())
-    rootDirectory: bpy.props.StringProperty(name="rootDirectory", default="", options=set())
+    path: bpy.props.StringProperty(name="path", subtype="FILE_PATH", default="", options=set())
+    rootDirectory: bpy.props.StringProperty(name="Root Directory", subtype="DIR_PATH", default="", options=set())
     generateBlenderMaterials: bpy.props.BoolProperty(default=True, options=set())
     applySmoothShading: bpy.props.BoolProperty(default=True, options=set())
     markSharpEdges: bpy.props.BoolProperty(default=True, options=set())

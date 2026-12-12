@@ -132,6 +132,20 @@ class ImportPanel(bpy.types.Panel):
         layout.prop(scene.m3_import_options, "teamColor", text="Team Color")
 
 
+def _import_model(operator, scene):
+    filename = bpy.path.abspath(scene.m3_import_options.path)
+    if not filename:
+        operator.report({'ERROR'}, "Choose an M3 file to import.")
+        return {'CANCELLED'}
+    try:
+        m3import.importM3BasedOnM3ImportOptions(scene)
+    except Exception as exc:
+        mlog.exception("M3 import failed for %s", filename)
+        operator.report({'ERROR'}, f"M3 import failed: {exc}")
+        return {'CANCELLED'}
+    return {'FINISHED'}
+
+
 class M3_OT_import(bpy.types.Operator, bpy_extras.io_utils.ImportHelper):
     """Load a M3 file"""
     bl_idname = "m3.import"
@@ -152,8 +166,7 @@ class M3_OT_import(bpy.types.Operator, bpy_extras.io_utils.ImportHelper):
         mlog.debug("Import %s" % self.properties.filepath)
         scene = context.scene
         scene.m3_import_options.path = self.properties.filepath
-        m3import.importM3BasedOnM3ImportOptions(scene)
-        return {"FINISHED"}
+        return _import_model(self, scene)
 
     def invoke(self, context, event):
         context.window_manager.fileselect_add(self)
@@ -166,9 +179,9 @@ class M3_OT_import(bpy.types.Operator, bpy_extras.io_utils.ImportHelper):
 class M3_OT_quickImport(bpy.types.Operator):
     bl_idname = "m3.quick_import"
     bl_label = "Quick Import"
-    bl_description = "Imports the model to the specified m3 path without asking further questions"
+    bl_description = "Import from the M3 file path in Scene Properties"
+    bl_options = {"UNDO"}
 
-    def invoke(self, context, event):
+    def execute(self, context):
         scene = context.scene
-        m3import.importM3BasedOnM3ImportOptions(scene)
-        return {"FINISHED"}
+        return _import_model(self, scene)

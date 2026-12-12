@@ -1,55 +1,44 @@
-**⚠️ THIS SOFTWARE IS OBSOLETE AND NO LONGER MAINTAINED ⚠️**
+# StarCraft II M3 Import-Export for Blender 4.3
 
----
+Version 0.6.0 is a compatibility fork of [SC2Mapster/m3addon](https://github.com/SC2Mapster/m3addon/tree/58935005c4465a219a740f6b740253533eda773f). Florian Köberle originally created the add-on. The upstream authors and contributors retain their credits. This version targets Blender 4.3 and was tested with Blender 4.3.2 on Linux. See [LICENSE](LICENSE) for the GPL terms.
 
-* 🚨 DOESN'T WORK WITH BLENDER VERSIONS NEWER THAN **BLENDER v3.6** \
-  *(was tested and developed on earlier releases of v3.x)*
-* 🔥 RECOMMENDED REPLACEMENT 🔗 [**M3Studio**](https://github.com/Solstice245/m3studio) \
-  *(keep in mind it *might* not work on a bleeding edge releaeses of Blender either - consult its docs or issues tab)*
+## Install
 
-> If you wanna learn more, head to: [State of the development. And why you shouldn't use this addon anymore](https://github.com/SC2Mapster/m3addon/issues/48).
+1. Disable any older copy of m3addon to avoid duplicate operators.
+2. In Blender, open **Edit → Preferences → Add-ons**. Use the top-right dropdown and select **Install from Disk…**.
+3. Select **m3addon-0.6.0-Blender-4.3.zip** as downloaded. Leave it zipped.
+4. Search for **StarCraft II M3 Import-Export** and enable the checkbox if necessary.
 
----
+## Open a model
 
-**⚠️ THIS SOFTWARE IS OBSOLETE AND NO LONGER MAINTAINED ⚠️**
+1. Start in an empty scene. Open **File → Import → StarCraft 2 Model / Animation (.m3/.m3a)** and select an extracted M3 file.
+2. Choose **Everything** for the animated rig, materials and other M3 data. For geometry alone, choose **Mesh with materials only**. Import sets timing to 30 fps.
+3. For a file that references `Assets/Textures/Example.dds`, set **Root Directory** to the directory containing `Assets`. The add-on also looks beside the model and in the selected folder for the bare filename. It does not extract game archives.
+4. Open **Scene Properties → M3 Animation Sequences**, choose a sequence and play the timeline. Use Material Preview to inspect standard materials. If textures are missing, correct **Root Directory** under **M3 Import** and click **Generate Blender Materials**. Regeneration replaces Blender material slots on meshes with assigned M3 materials.
+5. Save a working copy as a Blender file. For M3 output, use **File → Export → StarCraft 2 Model (.m3)** and a new filename. Each exported mesh needs one to four UV maps and an assigned M3 material. The exporter uses the meshes and rigs in the scene, including unselected objects. Apply extra modifiers on a copy first. Sharp edges use the bind mesh's corner normals. Apply angle-based Edge Split modifiers before export.
 
-# m3addon - Blender Import-Export for m3 file format.
+## What changed
 
-**Blender** addon to **import and export** models in **`.m3`** format, which is used in Blizzard's games: **StarCraft II** and **Heroes of the Storm**.
+- Mesh import uses Blender 4.3 face attributes, UV layers and color attributes. Export reads corner normals and no longer duplicates and deletes scene objects.
+- Mirrored bones and nonuniform bind scales are handled before computing bone orientation. Keys between 30 fps frames retain fractional timestamps on import. Attachments use their indexed bones even when the names differ.
+- Blender materials use the current Principled BSDF inputs and packed normal channels. Import preserves the selected render engine and resolves Windows-style M3 texture references on other platforms.
+- Material panels handle empty selections. Disabling the add-on unregisters its properties and menus.
 
->Originally made by: [Florian Köberle](https://github.com/flo/m3addon) *(aka "println")*.
+## Verification and limits
 
-## Installation
+Run `python build_addon.py` in the source checkout to create the ZIP under `dist`. Run `python tests/run.py` to build, install and exercise it in a temporary Blender profile. Set the `BLENDER` environment variable to the executable path if it is outside PATH. The tests create their own assets.
 
-1. Download:
-    * **[Most recent version](https://github.com/SC2Mapster/m3addon/archive/master.zip)**
-    * Older versions, no longer maintained:
-      * [Blender 2.7X](https://github.com/SC2Mapster/m3addon/archive/blender-2.7.zip)
-2. Install addon using one of the methods:
-    * __Option A__ (automatic):
-      * From Blender menu, navigate to `Edit -> Preferences`. Then `Add-ons` tab.
-      * Click on the `Install` button and point it to downloaded zipfile.
-    * __Option B__ (manual):
-      * Extract zipfile to `m3addon` directory which should be placed in following location:
-      * Windows:\
-        `%APPDATA%\Blender Foundation\Blender\2.80\scripts\addons`
-      * Linux: \
-        `~/.config/blender/2.80/scripts/addons`
-      * *(If addon won't appear as a choice in the Blender's preferences, click `Refresh` button or restart the application.)*
-3. Activate the addon in Blender preferences: toggle on the checkbox `[✓]` for `m3addon` entry in Add-ons tab.
+The tests cover add-on registration, panel availability, all four import presets, static MODL 23/26/29 files, four UV sets, vertex color and alpha, face signs, DDS and PNG loading, material regeneration, a mirrored two-bone rig, attachment targeting, animation playback and a second import. Separate checks used six distinct M3 files from [TalDarimVSTemplar](https://github.com/nice-username/TalDarimVSTemplar.SC2Mod/tree/311867d431f12d3fcf14d4bce0da7197ac3adf65) and [FreeCamera](https://github.com/nice-username/FreeCamera.SC2Mod/tree/ffe5e3d1643174a3980107e00134da1810c5ea02). No game assets ship with this package.
 
-![](https://i.imgur.com/Jpp075Q.png)
+- Blender material nodes approximate standard materials. Some effects, physics and composite layers are stored as M3 data and may look different in Blender. External textures must be supplied separately.
+- Bone animation export samples at 30 fps. Standalone M3A workflows, every M3 structure version, and other Blender versions remain unverified.
+- **Validate exports in the StarCraft II Editor before use.** The upstream exporter warns that rigid-body exports can corrupt a model or crash the game. Keep the original files. Blender re-import checks do not establish in-game compatibility.
 
-### Useful links
+## Upstream feature reference
 
-* [Bug tracker](https://github.com/SC2Mapster/m3addon/issues): Encountered a bug? Feel free to report, but please include any relevant details. For general import/export related bugs, **provide a name of the model**. Assuming it comes from either StarCraft II or Heroes of the Storm, the filename is enough - we can obtain the file(s) from local installation directory to reproduce the issue.
-* [SC2Mapster Discord Server](https://discord.gg/fpY4exB): Gathers a small community of people familiar with this addon (channel `#artisttavern`). That's the place to go for some general guidance and support.
+The following notes describe the inherited format support and developer tools. The standalone conversion scripts are available in the source checkout.
 
-## Features
-
-The Python scripts can be used as a Blender addon.
-
-Currently, the following content can be exported and imported:
+The upstream project lists support for the following M3 data.
 
 * Animations
 * Meshes with up to 4 UV layers

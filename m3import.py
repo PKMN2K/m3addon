@@ -25,11 +25,7 @@ from . import shared
 from . import cm
 import bpy
 import mathutils
-import math
-import bmesh
-from bpy_extras import io_utils
 import bpy.types as bt
-from os import path
 
 
 def toBlenderQuaternion(m3Quaternion):
@@ -71,6 +67,13 @@ def msToFrame(timeInMS):
     return round(timeInMS / 1000.0 * FRAME_RATE)
 
 
+def keyFramePosition(timeInMS):
+    # M3 times are integer milliseconds. Snap ordinary 30 fps keys (33, 66,
+    # 100...) but retain subframes, e.g. 16 ms must not replace the 0 ms key.
+    frame = timeInMS * FRAME_RATE / 1000.0
+    return round(frame) if abs(frame - round(frame)) < 0.025 else frame
+
+
 def insertLinearKeyFrame(curve, frame, value):
     keyFrame = curve.keyframe_points.insert(frame, value)
     keyFrame.interpolation = "LINEAR"
@@ -85,7 +88,7 @@ def frameValuePairs(timeValueMap):
     timeValues = list(timeValueMap.keys())
     timeValues.sort()
     for timeInMS in timeValues:
-        frame = msToFrame(timeInMS)
+        frame = keyFramePosition(timeInMS)
         value = timeValueMap[timeInMS]
         yield(frame, value)
 
@@ -188,71 +191,32 @@ def determineTails(m3Bones, heads, boneDirectionVectors):
             childBoneIndexLists[boneEntry.parent].append(boneIndex)
 
     tails = []
-    for m3Bone, head, childIndices, boneDirectionVector in zip(m3Bones, heads, childBoneIndexLists, boneDirectionVectors):
-
-        if False:
-            if len(childIndices) == 1:
-                tail = heads[childIndices[0]]
-            elif len(childIndices) > 1:
-                childDeltaSum = mathutils.Vector((0.0, 0.0, 0.0))
-                for childIndex in childIndices:
-                    headToChildHead = heads[childIndex] - head
-                    childDeltaSum += headToChildHead
-                childDeltaAvg = childDeltaSum / len(childIndices)
-                tail = head + childDeltaAvg
-            elif m3Bone.parent != -1:
-                parentDelta = tails[m3Bone.parent] - heads[m3Bone.parent]
-                tail = head + (parentDelta * 0.5)
-            else:
-                tail = head + mathutils.Vector((0.0, 0.1, 0.0))
+    for head, childIndices, direction in zip(heads, childBoneIndexLists, boneDirectionVectors):
+        length = 0.1
+        for childIndex in childIndices:
+            delta = heads[childIndex] - head
+            if delta.length >= 0.0001 and delta.angle(direction) < 0.1:
+                length = delta.length
+        # Very distant helper bones can lose their entire length when rounded
+        # to Blender's float coordinates. Bound retries for invalid transforms.
+        for _ in range(128):
+            tail = head + length * direction
+            if (tail - head).length > 0:
+                tails.append(tail)
+                break
+            length *= 2
         else:
-            length = 0.1
-            for childIndex in childIndices:
-                headToChildHead = heads[childIndex] - head
-                if headToChildHead.length >= 0.0001:
-                    if abs(headToChildHead.angle(boneDirectionVector)) < 0.1:
-                        length = headToChildHead.length
-            tailOffset = length * boneDirectionVector
-            tail = head + tailOffset
-            # At extreme high tail/head values a higher offset needs to be chosen
-            # since otherwise tail and head is the same due to rouding mistakes
-            # If head and tail are the same then the bone will be removed after leaving edit mode
-            # The length of tailOffset gets doubled each step in order to get in a reasonable amount of steps
-            # to a value that matters
-            while (tail - head).length == 0:
-                tailOffset *= 2
-                tail = head + tailOffset
-
-        tails.append(tail)
+            raise ValueError("An M3 bone has an invalid rest direction.")
     return tails
 
 
-def determineRolls(absoluteBoneRestPositions, heads, tails):
-    rolls = []
-    for absBoneRestMatrix, head, tail in zip(absoluteBoneRestPositions, heads, tails):
-        editBoneMatrix = boneMatrix(head=head, tail=tail, roll=0)
-        boneMatrix3x3 = editBoneMatrix.to_3x3()
-
-        angleZToZ = boneMatrix3x3.col[2].angle(absBoneRestMatrix.col[2].to_3d())
-        angleZToX = boneMatrix3x3.col[2].angle(absBoneRestMatrix.col[0].to_3d())
-
-        if angleZToX > math.pi / 2.0:
-            rollAngle = angleZToZ
-        else:
-            rollAngle = -angleZToZ
-
-        rolls.append(rollAngle)
-    return rolls
-
-
-def determineAbsoluteBoneRestPositions(model):
-    matrices = []
-    for inverseBoneRestPosition in model.absoluteInverseBoneRestPositions:
-        matrix = toBlenderMatrix(inverseBoneRestPosition.matrix)
-        matrix = matrix.inverted()
-        matrix = matrix @ shared.rotFixMatrix
-        matrices.append(matrix)
-    return matrices
+def determineAbsoluteBoneRestPositions(model, bindScaleMatrices):
+    # IREF = bindScale @ inverse(rest @ rotFixInverse). Remove the signed
+    # scale before choosing a Blender bone direction, including mirrored limbs.
+    return [
+        toBlenderMatrix(entry.matrix).inverted() @ bind @ shared.rotFixMatrix
+        for entry, bind in zip(model.absoluteInverseBoneRestPositions, bindScaleMatrices)
+    ]
 
 
 class M3ToBlenderDataTransferer:
@@ -436,20 +400,24 @@ class AnimationTempData:
 class Importer:
 
     def importM3BasedOnM3ImportOptions(self, scene: bt.Scene):
-        fileName = scene.m3_import_options.path
+        fileName = bpy.path.abspath(scene.m3_import_options.path)
         self.contentPreset = scene.m3_import_options.contentPreset
-        self.rootDirectory = scene.m3_import_options.rootDirectory
-        if (self.rootDirectory == ""):
-            self.rootDirectory = path.dirname(fileName)
         self.scene = scene
         # print('loadModel', timeit(lambda: m3.loadModel(fileName), number=1))
         self.model = m3.loadModel(fileName)
+        if len(self.model.bones) != len(self.model.absoluteInverseBoneRestPositions):
+            raise ValueError("The number of M3 bones and inverse bind matrices differs.")
+        if bpy.ops.object.mode_set.poll():
+            bpy.ops.object.mode_set(mode='OBJECT')
+        if bpy.ops.object.select_all.poll():
+            bpy.ops.object.select_all(action='DESELECT')
         self.sequenceNameAndSTCIndexToAnimIdSet = {}
         self.armature: bpy.types.Armature = None
         self.armatureObject: bpy.types.Object = None
-        self.boneNames = []
+        self.boneNames = None if self.contentPreset == cm.M3ImportContentPreset.MeshMaterials else []
 
         scene.render.fps = FRAME_RATE
+        scene.render.fps_base = 1.0
         self.animations = []
         self.animIdToLongAnimIdMap = {}
 
@@ -470,7 +438,7 @@ class Importer:
             if not self.armatureObject:
                 self.createArmatureObject()
             else:
-                scene.view_layers[0].objects.active = self.armatureObject
+                bpy.context.view_layer.objects.active = self.armatureObject
                 self.armatureObject.select_set(True)
 
             self.createBones()
@@ -530,12 +498,12 @@ class Importer:
         armatureObject = bpy.data.objects.new("Armature Object", self.armature)
         armatureObject.location = scene.cursor.location
         scene.collection.objects.link(armatureObject)
-        scene.view_layers[0].objects.active = armatureObject
+        bpy.context.view_layer.objects.active = armatureObject
         armatureObject.select_set(True)
         self.armatureObject = armatureObject
 
     def createBones(self):
-        """ Imports the bones
+        r""" Imports the bones
 
         About the bone import:
         Let m_i be the matrix which does the rotation, scale and translation specified in the m3 file for a given bone i
@@ -576,7 +544,9 @@ class Importer:
         self.adjustM3BoneNames(model)
         # print("Creating bone structure in rest position")
 
-        absoluteBoneRestPositions = determineAbsoluteBoneRestPositions(model)
+        bindScales = self.determineBindScales()
+        bindScaleMatrices = self.scaleVectorsToMatrices(bindScales)
+        absoluteBoneRestPositions = determineAbsoluteBoneRestPositions(model, bindScaleMatrices)
 
         bpy.ops.object.mode_set(mode='EDIT')
         checkOrder(model.bones)
@@ -589,12 +559,9 @@ class Importer:
         # So the second column of a edit bone matrix represents the bone vector
         boneDirectionVectors = list(m.col[1].to_3d().normalized() for m in absoluteBoneRestPositions)
         tails = determineTails(model.bones, heads, boneDirectionVectors)
-        rolls = determineRolls(absoluteBoneRestPositions, heads, tails)
+        rollAxes = [matrix.col[2].to_3d() for matrix in absoluteBoneRestPositions]
 
-        bindScales = self.determineBindScales()
-        bindScaleMatrices = self.scaleVectorsToMatrices(bindScales)
-
-        editBones = self.createEditBones(model.bones, heads, tails, rolls, bindScales)
+        editBones = self.createEditBones(model.bones, heads, tails, rollAxes, bindScales)
 
         relEditBoneMatrices = self.determineRelEditBoneMatrices(model.bones, editBones)
 
@@ -613,7 +580,7 @@ class Importer:
 
                 bone.name = bone.name[len(unwantedPrefix):]
                 if bone.name == "":
-                    bone.name == "Null"
+                    bone.name = "Null"
 
                 bone.name = prefix + bone.name
                 return
@@ -659,8 +626,10 @@ class Importer:
         bindScales = []
         for inverseBoneRestPosition in self.model.absoluteInverseBoneRestPositions:
             matrix = toBlenderMatrix(inverseBoneRestPosition.matrix)
-            location, rotation, scale = matrix.decompose()
-            bindScales.append(scale)
+            # The inverse bind matrix scales rows, not columns. Transpose its
+            # linear part to extract scale independent of the bone orientation.
+            linear = matrix.to_3x3().transposed().to_4x4()
+            bindScales.append(linear.decompose()[2])
         return bindScales
 
     def scaleVectorsToMatrices(self, scaleVectors):
@@ -742,7 +711,7 @@ class Importer:
 
             frames = []
             for timeInMS in timeEntries:
-                frames.append(msToFrame(timeInMS))
+                frames.append(keyFramePosition(timeInMS))
 
             group = boneName
             if locationAnimId in animIdToTimeValueMap:
@@ -788,10 +757,13 @@ class Importer:
 
     def createLayers(self, scene, material, m3Material, materialAnimPathPrefix):
         for layerFieldName in shared.layerFieldNamesOfM3Material(m3Material):
-            m3Layer = getattr(m3Material, layerFieldName)[0]
+            entries = getattr(m3Material, layerFieldName)
             layerIndex = len(material.layers)
             materialLayer = material.layers.add()
             materialLayer.name = shared.layerFieldNameToNameMap[layerFieldName]
+            if not entries:
+                continue
+            m3Layer = entries[0]
             animPathPrefix = "%slayers[%s]." % (materialAnimPathPrefix, layerIndex)
             layerTransferer = M3ToBlenderDataTransferer(self, scene, animPathPrefix, blenderObject=materialLayer, m3Object=m3Layer)
             shared.transferMaterialLayer(layerTransferer)
@@ -812,6 +784,17 @@ class Importer:
             for division in self.model.divisions:
                 for m3Object in division.objects:
                     matRefIndicesToImport.add(m3Object.materialReferenceIndex)
+            # Composite layers reference other materials by index.
+            pending = list(matRefIndicesToImport)
+            while pending:
+                ref = self.model.materialReferences[pending.pop()]
+                if ref.materialType == shared.compositeMaterialTypeIndex:
+                    materials = getattr(self.model, shared.m3MaterialFieldNames[ref.materialType])
+                    for section in materials[ref.materialIndex].sections:
+                        index = section.materialReferenceIndex
+                        if index not in matRefIndicesToImport:
+                            matRefIndicesToImport.add(index)
+                            pending.append(index)
         else:
             # Import all materials:
             matRefIndicesToImport = set(range(len(self.model.materialReferences)))
@@ -913,9 +896,7 @@ class Importer:
         scene = bpy.context.scene
         m = self.model.tightHitTest.matrix
         matrixIsZero = self.m3Vector4IsZero(m.x) and self.m3Vector4IsZero(m.y) and self.m3Vector4IsZero(m.z) and self.m3Vector4IsZero(m.w)
-        if matrixIsZero:
-            pass  # known bug of some unoffical exporters
-        else:
+        if not matrixIsZero and self.model.tightHitTest.boneIndex >= 0:
             self.intShapeObject(scene.m3_tight_hit_test, self.model.tightHitTest)
 
     def createFuzzyHitTests(self):
@@ -1306,7 +1287,6 @@ class Importer:
 
         for attachmentPointIndex, m3AttachmentPoint in enumerate(self.model.attachmentPoints):
             boneIndex = m3AttachmentPoint.boneIndex
-            boneEntry = self.model.bones[boneIndex]
             boneNameInBlender = self.boneNames[boneIndex]
 
             attachmentPoint = scene.m3_attachment_points.add()
@@ -1321,21 +1301,14 @@ class Importer:
                 attachmentPoint.volumeSize1 = m3AttchmentVolume.size1
                 attachmentPoint.volumeSize2 = m3AttchmentVolume.size2
 
+            # ATT_ names can differ in case or prefix from their actual bones.
+            # Keep the indexed bone and avoid triggering the UI's create callback.
+            attachmentPoint.name = m3AttachmentPoint.name.removeprefix(shared.attachmentPointPrefix)
+            attachmentPoint.boneName = boneNameInBlender
             attachmentPoint.bl_update = True
-
-            prefixedName = m3AttachmentPoint.name
-            if not prefixedName.startswith(shared.attachmentPointPrefix):
-                pass
-                # print("Warning: The name of the attachment %s does not start with %s" % (prefixedName, shared.attachmentPointPrefix))
-
-            if boneEntry.name == boneNameInBlender:
-                attachmentPoint.name = prefixedName[len(shared.attachmentPointPrefix):]
-            else:
-                # If the bone name was to long, or when there was already a bone with that name
-                # Use the new bone name to determine the name
-                attachmentPoint.name = shared.attachmentPointNameFromBoneName(boneNameInBlender)
-
-            bone = self.armature.bones[attachmentPoint.boneName]
+            bone = self.armature.bones[boneNameInBlender]
+            poseBone = self.armatureObject.pose.bones[boneNameInBlender]
+            shared.updateBoneShapeOfAttachmentPoint(attachmentPoint, bone, poseBone)
             bone.hide = not showAttachmentPoints
 
     def getNameOfMaterialWithReferenceIndex(self, materialReferenceIndex):
@@ -1417,13 +1390,13 @@ class Importer:
                     oldVertexIndexToTupleIdMap[vertexIndex] = idTuple
 
                 nonTrianglesCounter = 0
-                tranglesWithOldIndices = []
+                trianglesWithOldIndices = []
                 for face in facesWithOldIndices:
                     t0 = oldVertexIndexToTupleIdMap[face[0]]
                     t1 = oldVertexIndexToTupleIdMap[face[1]]
                     t2 = oldVertexIndexToTupleIdMap[face[2]]
                     if (t0 != t1 and t0 != t2 and t1 != t2):
-                        tranglesWithOldIndices.append(face)
+                        trianglesWithOldIndices.append(face)
                     else:
                         nonTrianglesCounter += 1
                 if nonTrianglesCounter > 0:
@@ -1431,7 +1404,6 @@ class Importer:
                     # print("Warning: The mesh contained %d invalid triangles which have been ignored" % nonTrianglesCounter)
 
                 vertexPositions = []
-                vertexSign = []
                 nextNewVertexIndex = 0
                 oldVertexIndexToNewVertexIndexMap = {}
                 newVertexIndexToOldVertexIndicesMap = {}
@@ -1445,7 +1417,6 @@ class Importer:
                         nextNewVertexIndex += 1
                         m3Vertex = m3Vertices[vertexIndex]
                         vertexPositions.append((m3Vertex.position.x, m3Vertex.position.y, m3Vertex.position.z))
-                        vertexSign.append(m3Vertex.sign)
                         vertexIdTupleToNewIndexMap[idTuple] = newIndex
                     oldVertexIndexToNewVertexIndexMap[vertexIndex] = newIndex
                     # store which old vertex indices where merged to a new one:
@@ -1459,7 +1430,7 @@ class Importer:
                 # the old face indices however are still later required to figure out
                 # what Uv coordinates a face has.
                 trianglesWithNewIndices = []
-                for faceWithOldIndices in tranglesWithOldIndices:
+                for faceWithOldIndices in trianglesWithOldIndices:
                     i0 = oldVertexIndexToNewVertexIndexMap[faceWithOldIndices[0]]
                     i1 = oldVertexIndexToNewVertexIndexMap[faceWithOldIndices[1]]
                     i2 = oldVertexIndexToNewVertexIndexMap[faceWithOldIndices[2]]
@@ -1468,21 +1439,25 @@ class Importer:
                         faceWithNewIndices = (i0, i1, i2)
                         trianglesWithNewIndices.append(faceWithNewIndices)
 
-                mesh.vertices.add(len(vertexPositions))
-                mesh.vertices.foreach_set("co", io_utils.unpack_list(vertexPositions))
-
-                triangleCount = len(trianglesWithNewIndices)
-                mesh.polygons.add(triangleCount)
-                mesh.loops.add(triangleCount * 3)
-                mesh.polygons.foreach_set("loop_start", range(0, triangleCount * 3, 3))
-                mesh.polygons.foreach_set("loop_total", (3,) * triangleCount)
-                mesh.loops.foreach_set("vertex_index", io_utils.unpack_list(trianglesWithNewIndices))
+                # Blender 4.x computes loop counts from the face offsets.
+                mesh.from_pydata(vertexPositions, [], trianglesWithNewIndices,
+                                 shade_flat=not self.scene.m3_import_options.applySmoothShading)
+                # The sign belongs to a face, even when UV seams share positions.
+                signs = mesh.attributes.new("m3sign", 'INT', 'FACE')
+                signs.data.foreach_set("value", [
+                    int(any(m3Vertices[index].sign > 0 for index in face))
+                    for face in trianglesWithOldIndices
+                ])
+                if vertexStructureDescription.hasField("color"):
+                    colors = mesh.color_attributes.new(name="color", type='FLOAT_COLOR', domain='CORNER')
+                    for loop, index in enumerate(i for face in trianglesWithOldIndices for i in face):
+                        colors.data[loop].color = toBlenderColorVector(m3Vertices[index].color)
 
                 for vertexUVAttribute in ["uv0", "uv1", "uv2", "uv3"]:
                     if vertexStructureDescription.hasField(vertexUVAttribute):
                         uvLayer = mesh.uv_layers.new()
                         for faceIndex, polygon in enumerate(mesh.polygons):
-                            oldIndices = tranglesWithOldIndices[faceIndex]
+                            oldIndices = trianglesWithOldIndices[faceIndex]
                             for i in range(3):
                                 uvLayer.data[polygon.loop_start + i].uv = toBlenderUVCoordinate(
                                     getattr(m3Vertices[oldIndices[i]], vertexUVAttribute),
@@ -1512,26 +1487,11 @@ class Importer:
                                 boneWeight = boneWeightAsInt / 255.0
                                 vertexGroup.add([oldVertexIndexToNewVertexIndexMap[vertexIndex]], boneWeight, 'REPLACE')
 
-                bpy.ops.object.mode_set(mode='OBJECT')
+                if bpy.ops.object.mode_set.poll():
+                    bpy.ops.object.mode_set(mode='OBJECT')
                 bpy.ops.object.select_all(action='DESELECT')
-                self.scene.view_layers[0].objects.active = meshObject
+                bpy.context.view_layer.objects.active = meshObject
                 meshObject.select_set(True)
-                bpy.ops.object.mode_set(mode='EDIT')
-
-                bm = bmesh.from_edit_mesh(mesh)
-                layer = bm.faces.layers.int.new("m3sign")
-                for face in bm.faces:
-                    for vert in face.verts:
-                        if vertexSign[vert.index] == 1.0:
-                            face[layer] = 1
-                            break
-
-                # Need to set mode back to object so that bmesh is cleared and does not interfere with the rest of the operations
-                bpy.ops.object.mode_set(mode='OBJECT')
-
-                if self.scene.m3_import_options.applySmoothShading:
-                    for polygon in mesh.polygons:
-                        polygon.use_smooth = True
 
                 if self.scene.m3_import_options.markSharpEdges:
                     self.markBordersEdgesSharp(mesh)
@@ -1559,7 +1519,7 @@ class Importer:
     def setOriginToCenter(self, meshObject):
         bpy.ops.object.mode_set(mode='OBJECT')
         bpy.ops.object.select_all(action='DESELECT')
-        self.scene.view_layers[0].objects.active = meshObject
+        bpy.context.view_layer.objects.active = meshObject
         meshObject.select_set(True)
         bpy.ops.object.origin_set(type='ORIGIN_GEOMETRY', center='MEDIAN')
 
@@ -1633,7 +1593,7 @@ class Importer:
 
         return names
 
-    def createEditBones(self, m3Bones, heads, tails, rolls, bindScales):
+    def createEditBones(self, m3Bones, heads, tails, rollAxes, bindScales):
 
         for m3Bone in m3Bones:
             self.boneNames.append(m3Bone.name)
@@ -1641,9 +1601,10 @@ class Importer:
         editBones = []
         for index, boneEntry in enumerate(m3Bones):
             editBone = self.armature.edit_bones.new(self.boneNames[index])
+            self.boneNames[index] = editBone.name
             editBone.head = heads[index]
             editBone.tail = tails[index]
-            editBone.roll = rolls[index]
+            editBone.align_roll(rollAxes[index])
 
             if boneEntry.parent != -1:
                 parentEditBone = editBones[boneEntry.parent]
@@ -1691,7 +1652,7 @@ class Importer:
         if ob.animation_data is None:
             ob.animation_data_create()
 
-        actionName = ob.name + animation.name
+        actionName = shared.animationActionName(ob, animation.name)
         action = bpy.data.actions[actionName] if actionName in bpy.data.actions else bpy.data.actions.new(actionName)
         action.use_fake_user = True
         action.id_root = shared.typeIdOfObject(ob)
@@ -1863,7 +1824,7 @@ class Importer:
     def animateVector2(self, objectWithAnimationData, path, animId, defaultValue):
         defaultAction = shared.getOrCreateDefaultActionFor(objectWithAnimationData)
         shared.setDefaultValue(defaultAction, path, 0, defaultValue.x)
-        shared.setDefaultValue(defaultAction, path, 0, defaultValue.y)
+        shared.setDefaultValue(defaultAction, path, 1, defaultValue.y)
 
         self.addAnimIdData(animId, objectId=shared.animObjectIdScene, animPath=path)
         for action, timeValueMap in self.actionAndTimeValueMapPairsFor(animId):
@@ -1925,39 +1886,6 @@ class Importer:
                 insertLinearKeyFrame(maxYCurve, frame, value.maxBorder.y)
                 insertLinearKeyFrame(maxZCurve, frame, value.maxBorder.z)
                 insertLinearKeyFrame(radiusCurve, frame, value.radius)
-
-
-def boneRotMatrix(head, tail, roll):
-    """unused: python port of the Blender C Function vec_roll_to_mat3 """
-    v = tail - head
-    v.normalize()
-    target = mathutils.Vector((0, 1, 0))
-    axis = target.cross(v)
-    if axis.dot(axis) > 0.000001:
-        axis.normalize()
-        theta = target.angle(v)
-        bMatrix = mathutils.Matrix.Rotation(theta, 3, axis)
-    else:
-        if target.dot(v) > 0:
-            updown = 1.0
-        else:
-            updown = -1.0
-
-        bMatrix = mathutils.Matrix((
-            (updown, 0, 0),
-            (0, updown, 0),
-            (0, 0, 1)))
-
-    rMatrix = mathutils.Matrix.Rotation(roll, 3, v)
-    return rMatrix @ bMatrix
-
-
-def boneMatrix(head, tail, roll):
-    """unused: how blender calculates the matrix of a bone """
-    rotMatrix = boneRotMatrix(head, tail, roll)
-    matrix = rotMatrix.to_4x4()
-    matrix.translation = head
-    return matrix
 
 
 def importM3BasedOnM3ImportOptions(scene):

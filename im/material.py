@@ -50,7 +50,7 @@ def createMaterialForMesh(scene: bt.Scene, mesh: bt.Mesh):
             finalDiffuseColorOutputSocket = diffuseTextureNode.outputs["Color"]
     else:
         rgbNode = tree.nodes.new("ShaderNodeRGB")
-        rgbNode.outputs[0].default_value = (0, 0, 0, 1)
+        rgbNode.outputs[0].default_value = diffuseLayer.color if diffuseLayer.colorEnabled == "1" else (0.8, 0.8, 0.8, 1)
         finalDiffuseColorOutputSocket = rgbNode.outputs[0]
 
     # normal
@@ -72,9 +72,10 @@ def createMaterialForMesh(scene: bt.Scene, mesh: bt.Mesh):
     if normalMapNode is not None:
         tree.links.new(normalMapNode.outputs["Normal"], shaderBSDF.inputs["Normal"])
     if specularTextureNode is not None:
-        tree.links.new(specularTextureNode.outputs["Color"], shaderBSDF.inputs["Specular"])
+        tree.links.new(specularTextureNode.outputs["Color"], shaderBSDF.inputs["Specular IOR Level"])
     if emissiveTextureNode is not None:
-        tree.links.new(emissiveTextureNode.outputs["Color"], shaderBSDF.inputs["Emission"])
+        shaderBSDF.inputs["Emission Strength"].default_value = 1.0
+        tree.links.new(emissiveTextureNode.outputs["Color"], shaderBSDF.inputs["Emission Color"])
 
     # output
     outputNode = tree.nodes.new("ShaderNodeOutputMaterial")
@@ -84,7 +85,6 @@ def createMaterialForMesh(scene: bt.Scene, mesh: bt.Mesh):
     shared.layoutInputNodesOf(tree)
 
     # Remove old materials:
-    while len(mesh.materials) > 0:
-        mesh.materials.pop(index=0, update_data=True)
+    mesh.materials.clear()
 
     mesh.materials.append(realMaterial)

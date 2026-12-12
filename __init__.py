@@ -20,21 +20,19 @@
 # ##### END GPL LICENSE BLOCK #####
 
 bl_info = {
-    "name": "m3addon for M3 format: used by Blizzard's StarCraft 2 and Heroes of the Storm",
+    "name": "StarCraft II M3 Import-Export (m3addon)",
     "author": "Florian Köberle, netherh, chaos2night, Talv, Solstice245",
-    "version": (0, 5, 1),
-    "blender": (2, 80, 0),
-    "location": "Properties Editor -> Scene -> M3 Panels",
+    "version": (0, 6, 0),
+    "blender": (4, 3, 0),
+    "location": "File > Import / Export and Scene Properties > M3",
     "description": "Allows to export and import models in M3 format.",
     "category": "Import-Export",
-    "doc_url": "https://github.com/SC2Mapster/m3addon/blob/master/README.md",
-    "tracker_url": "https://github.com/SC2Mapster/m3addon/issues"
 }
 
 # force reload of imported modules on second load of __init__.py
 # that is when `Reload Scripts` action is used in the blender interface
 if "bpy" in locals() and "mlog" in locals():
-    import imp
+    import importlib
     localModules = [
         ["shared"],
         ["cm", "base"],
@@ -57,7 +55,7 @@ if "bpy" in locals() and "mlog" in locals():
             submod = dict(locals())[plist.pop(0)]
             while submod:
                 mlog.debug("Reloading \"%s\"" % submod)
-                imp.reload(submod)
+                importlib.reload(submod)
                 if not len(plist):
                     break
                 currName = plist.pop(0)
@@ -454,12 +452,12 @@ def handleAnimationSequenceEndFrameChange(self, context):
     context.scene.frame_end = self.exlusiveEndFrame - 1
 
 
-def handleAnimationChange(ob, animation, prefix=""):
+def handleAnimationChange(ob, animation):
     animationData = ob.animation_data
 
     if animation:
-        animationName = prefix + animation.name
-        action = bpy.data.actions[animationName] if animationName in bpy.data.actions else bpy.data.actions.new(prefix + animation.name)
+        animationName = shared.animationActionName(ob, animation.name)
+        action = bpy.data.actions.get(animationName) or bpy.data.actions.new(animationName)
         action.id_root = shared.typeIdOfObject(ob)
         action.use_fake_user = True
     else:
@@ -485,17 +483,19 @@ def handleAnimationSequenceIndexChange(self, context):
             animationData = ob.animation_data
             if animationData is None:
                 ob.animation_data_create()
-            handleAnimationChange(ob, animation, prefix="Armature Object")
+            handleAnimationChange(ob, animation)
 
     if scene.animation_data is None:
         scene.animation_data_create()
-    handleAnimationChange(scene, animation, prefix="Scene")
+    handleAnimationChange(scene, animation)
 
 
 def handleAnimationSequenceNameChange(self, context):
-    if "Armature Object" + self.nameOld in bpy.data.actions:
-        bpy.data.actions["Armature Object" + self.nameOld].name = "Armature Object" + self.name
-        bpy.data.actions["Scene" + self.nameOld].name = "Scene" + self.name
+    if self.nameOld:
+        for prefix in ("Armature Object", "Scene"):
+            action = bpy.data.actions.get(prefix + self.nameOld)
+            if action:
+                action.name = prefix + self.name
     self.nameOld = self.name
 
 
@@ -2156,6 +2156,29 @@ def displayMaterialPropertiesFlags(scene: bt.Scene, layout: bt.UILayout, materia
         layout.prop(material, "drawAfterTransparency", text="Draw after transparency")
 
 
+def _material_reference(context, use_object):
+    # Blender can poll child panels even with an empty scene or no active layer.
+    scene = context.scene
+    if scene is None:
+        return None
+    if use_object:
+        obj = context.object
+        if obj and obj.type == 'MESH':
+            return scene.m3_material_references.get(obj.data.m3_material_name)
+    elif 0 <= scene.m3_material_reference_index < len(scene.m3_material_references):
+        return scene.m3_material_references[scene.m3_material_reference_index]
+    return None
+
+
+def _has_texture_layer(scene, ref):
+    if ref is None:
+        return False
+    material = cm.getMaterial(scene, ref.materialType, ref.materialIndex)
+    layers = getattr(material, 'layers', ())
+    index = scene.m3_material_layer_index
+    return 0 <= index < len(layers) and layers[index].colorEnabled == "0"
+
+
 class MaterialPropertiesPanel(ContextScenePanel, bpy.types.Panel):
     bl_idname = "OBJECT_PT_M3_material_properties"
     bl_label = "Properties"
@@ -2163,15 +2186,10 @@ class MaterialPropertiesPanel(ContextScenePanel, bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        scene = context.scene
-        ii = scene.m3_material_reference_index
-        if ii < 0:
-            return scene and False
-        mat = scene.m3_material_references[ii]
-        return scene and (mat.materialType != shared.stbMaterialTypeIndex and
-                          mat.materialType != shared.lensFlareMaterialTypeIndex and
-                          mat.materialType != shared.creepMaterialTypeIndex and
-                          mat.materialType != shared.terrainMaterialTypeIndex)
+        ref = _material_reference(context, False)
+        return ref is not None and ref.materialType not in (
+            shared.stbMaterialTypeIndex, shared.lensFlareMaterialTypeIndex,
+            shared.creepMaterialTypeIndex, shared.terrainMaterialTypeIndex)
 
     def draw(self, context):
         scene = context.scene
@@ -2192,13 +2210,10 @@ class ObjectMaterialPropertiesPanel(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        scene = context.scene
-        ob = context.object
-        mat = scene.m3_material_references.get(ob.data.m3_material_name)
-        return ob and mat is not None and (mat.materialType != shared.stbMaterialTypeIndex and
-                                           mat.materialType != shared.lensFlareMaterialTypeIndex and
-                                           mat.materialType != shared.creepMaterialTypeIndex and
-                                           mat.materialType != shared.terrainMaterialTypeIndex)
+        ref = _material_reference(context, True)
+        return ref is not None and ref.materialType not in (
+            shared.stbMaterialTypeIndex, shared.lensFlareMaterialTypeIndex,
+            shared.creepMaterialTypeIndex, shared.terrainMaterialTypeIndex)
 
     def draw(self, context):
         scene = context.scene
@@ -2218,9 +2233,9 @@ class MaterialPropertiesFlagsPanel(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        scene = context.scene
-        return scene and (scene.m3_material_references[scene.m3_material_reference_index].materialType == shared.standardMaterialTypeIndex or
-                          scene.m3_material_references[scene.m3_material_reference_index].materialType == shared.volumeNoiseMaterialTypeIndex)
+        ref = _material_reference(context, False)
+        return ref is not None and ref.materialType in (
+            shared.standardMaterialTypeIndex, shared.volumeNoiseMaterialTypeIndex)
 
     def draw(self, context):
         layout = self.layout
@@ -2243,10 +2258,9 @@ class ObjectMaterialPropertiesFlagsPanel(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        scene = context.scene
-        ob = context.object
-        return ob and (scene.m3_material_references.get(ob.data.m3_material_name).materialType == shared.standardMaterialTypeIndex or
-                       scene.m3_material_references.get(ob.data.m3_material_name).materialType == shared.volumeNoiseMaterialTypeIndex)
+        ref = _material_reference(context, True)
+        return ref is not None and ref.materialType in (
+            shared.standardMaterialTypeIndex, shared.volumeNoiseMaterialTypeIndex)
 
     def draw(self, context):
         layout = self.layout
@@ -2281,11 +2295,8 @@ class MaterialLayersPanel(ContextScenePanel, bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        ii = context.scene.m3_material_reference_index
-        if ii < 0:
-            return context.scene and False
-        mat = context.scene.m3_material_references[ii]
-        return context.scene and mat.materialType != shared.compositeMaterialTypeIndex
+        ref = _material_reference(context, False)
+        return ref is not None and ref.materialType != shared.compositeMaterialTypeIndex
 
     def draw(self, context):
         scene = context.scene
@@ -2306,10 +2317,8 @@ class ObjectMaterialLayersPanel(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        scene = context.scene
-        ob = context.object
-        matRef = scene.m3_material_references.get(ob.data.m3_material_name)
-        return context.object and matRef is not None and matRef.materialType != shared.compositeMaterialTypeIndex
+        ref = _material_reference(context, True)
+        return ref is not None and ref.materialType != shared.compositeMaterialTypeIndex
 
     def draw(self, context):
         scene = context.scene
@@ -2444,10 +2453,7 @@ class MaterialLayersUvPanel(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        scene = context.scene
-        matRef = scene.m3_material_references[scene.m3_material_reference_index]
-        mat = cm.getMaterial(scene, matRef.materialType, matRef.materialIndex)
-        return mat.layers[scene.m3_material_layer_index].colorEnabled == "0"
+        return _has_texture_layer(context.scene, _material_reference(context, False))
 
     def draw(self, context):
         layout = self.layout
@@ -2469,11 +2475,7 @@ class ObjectMaterialLayersUvPanel(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        scene = context.scene
-        ob = context.object
-        matRef = scene.m3_material_references.get(ob.data.m3_material_name)
-        mat = cm.getMaterial(scene, matRef.materialType, matRef.materialIndex)
-        return context.object and mat.layers[scene.m3_material_layer_index].colorEnabled == "0"
+        return _has_texture_layer(context.scene, _material_reference(context, True))
 
     def draw(self, context):
         layout = self.layout
@@ -2620,10 +2622,7 @@ class MaterialLayersRTTPanel(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        scene = context.scene
-        matRef = scene.m3_material_references[scene.m3_material_reference_index]
-        mat = cm.getMaterial(scene, matRef.materialType, matRef.materialIndex)
-        return mat.layers[scene.m3_material_layer_index].colorEnabled == "0"
+        return _has_texture_layer(context.scene, _material_reference(context, False))
 
     def draw(self, context):
         layout = self.layout
@@ -2648,11 +2647,7 @@ class ObjectMaterialLayersRTTPanel(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        scene = context.scene
-        ob = context.object
-        matRef = scene.m3_material_references.get(ob.data.m3_material_name)
-        mat = cm.getMaterial(scene, matRef.materialType, matRef.materialIndex)
-        return context.object and mat.layers[scene.m3_material_layer_index].colorEnabled == "0"
+        return _has_texture_layer(context.scene, _material_reference(context, True))
 
     def draw(self, context):
         layout = self.layout
@@ -3933,7 +3928,7 @@ class ExtraBonePropertiesPanel(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        return context.bone
+        return getattr(context, "bone", None) is not None
 
     def draw(self, context):
         layout = self.layout
@@ -4751,7 +4746,7 @@ class ObjectSignPanel(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        return context.object and context.object.type == "MESH"
+        return context.mode == "EDIT_MESH"
 
     def draw(self, context):
         layout = self.layout
@@ -5019,75 +5014,87 @@ classes = (
 )
 
 
+_registered_properties = []
+
+
+def _property(owner, name, definition):
+    setattr(owner, name, definition)
+    _registered_properties.append((owner, name))
+
+
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
-    bpy.types.Scene.m3_animation_index = bpy.props.IntProperty(update=handleAnimationSequenceIndexChange, default=-1)
-    bpy.types.Scene.m3_animations = bpy.props.CollectionProperty(type=M3Animation)
-    bpy.types.Scene.m3_material_layer_index = bpy.props.IntProperty()
-    bpy.types.Scene.m3_material_references = bpy.props.CollectionProperty(type=cm.M3Material)
-    bpy.types.Scene.m3_standard_materials = bpy.props.CollectionProperty(type=M3StandardMaterial)
-    bpy.types.Scene.m3_displacement_materials = bpy.props.CollectionProperty(type=M3DisplacementMaterial)
-    bpy.types.Scene.m3_composite_materials = bpy.props.CollectionProperty(type=M3CompositeMaterial)
-    bpy.types.Scene.m3_terrain_materials = bpy.props.CollectionProperty(type=M3TerrainMaterial)
-    bpy.types.Scene.m3_volume_materials = bpy.props.CollectionProperty(type=M3VolumeMaterial)
-    bpy.types.Scene.m3_volume_noise_materials = bpy.props.CollectionProperty(type=M3VolumeNoiseMaterial)
-    bpy.types.Scene.m3_creep_materials = bpy.props.CollectionProperty(type=M3CreepMaterial)
-    bpy.types.Scene.m3_stb_materials = bpy.props.CollectionProperty(type=M3STBMaterial)
-    bpy.types.Scene.m3_lens_flare_materials = bpy.props.CollectionProperty(type=M3LensFlareMaterial)
-    bpy.types.Scene.m3_buffer_materials = bpy.props.CollectionProperty(type=M3MaterialNode)
-    bpy.types.Scene.m3_material_reference_index = bpy.props.IntProperty(default=-1)
-    bpy.types.Scene.m3_cameras = bpy.props.CollectionProperty(type=M3Camera)
-    bpy.types.Scene.m3_camera_index = bpy.props.IntProperty(update=handleCameraIndexChanged, default=-1)
-    bpy.types.Scene.m3_particle_systems = bpy.props.CollectionProperty(type=M3ParticleSystem)
-    bpy.types.Scene.m3_particle_system_index = bpy.props.IntProperty(update=handleParticleSystemIndexChanged, default=-1)
-    bpy.types.Scene.m3_ribbons = bpy.props.CollectionProperty(type=M3Ribbon)
-    bpy.types.Scene.m3_ribbon_index = bpy.props.IntProperty(update=handleRibbonIndexChanged, default=-1)
-    bpy.types.Scene.m3_forces = bpy.props.CollectionProperty(type=M3Force)
-    bpy.types.Scene.m3_force_index = bpy.props.IntProperty(update=handleForceIndexChanged, default=-1)
-    bpy.types.Scene.m3_rigid_bodies = bpy.props.CollectionProperty(type=M3RigidBody)
-    bpy.types.Scene.m3_rigid_body_index = bpy.props.IntProperty(update=handleRigidBodyIndexChange, default=-1)
-    bpy.types.Scene.m3_lights = bpy.props.CollectionProperty(type=M3Light)
-    bpy.types.Scene.m3_light_index = bpy.props.IntProperty(update=handleLightIndexChanged, default=-1)
-    bpy.types.Scene.m3_billboard_behaviors = bpy.props.CollectionProperty(type=M3BillboardBehavior)
-    bpy.types.Scene.m3_billboard_behavior_index = bpy.props.IntProperty(update=handleBillboardBehaviorIndexChanged, default=-1)
-    bpy.types.Scene.m3_ik_chains = bpy.props.CollectionProperty(type=M3InverseKinematicChain)
-    bpy.types.Scene.m3_ik_chain_index = bpy.props.IntProperty(default=-1, update=handleIkChainIndexChanged)
-    bpy.types.Scene.m3_turret_behaviors = bpy.props.CollectionProperty(type=M3TurretBehavior)
-    bpy.types.Scene.m3_turret_behavior_index = bpy.props.IntProperty(default=-1)
-    bpy.types.Scene.m3_physics_joint_pivots = bpy.props.BoolProperty(options=set(), default=True, update=handlePhysicsJointPivotDisplay)
-    bpy.types.Scene.m3_physics_joints = bpy.props.CollectionProperty(type=M3PhysicsJoint)
-    bpy.types.Scene.m3_physics_joint_index = bpy.props.IntProperty(default=-1, update=handlePhysicsJointIndexChanged)
-    bpy.types.Scene.m3_projections = bpy.props.CollectionProperty(type=cm.M3Projection)
-    bpy.types.Scene.m3_projection_index = bpy.props.IntProperty(update=cm.handleProjectionIndexChanged, default=-1)
-    bpy.types.Scene.m3_warps = bpy.props.CollectionProperty(type=M3Warp)
-    bpy.types.Scene.m3_warp_index = bpy.props.IntProperty(update=handleWarpIndexChanged, default=-1)
-    bpy.types.Scene.m3_attachment_points = bpy.props.CollectionProperty(type=M3AttachmentPoint)
-    bpy.types.Scene.m3_attachment_point_index = bpy.props.IntProperty(update=handleAttachmentPointIndexChanged, default=-1)
-    bpy.types.Scene.m3_export_options = bpy.props.PointerProperty(type=cm.M3ExportOptions)
-    bpy.types.Scene.m3_import_options = bpy.props.PointerProperty(type=cm.M3ImportOptions)
-    bpy.types.Scene.m3_bone_visiblity_options = bpy.props.PointerProperty(type=M3BoneVisiblityOptions)
-    bpy.types.Scene.m3_visibility_test = bpy.props.PointerProperty(type=M3Boundings)
-    bpy.types.Scene.m3_animation_ids = bpy.props.CollectionProperty(type=M3AnimIdData)
-    bpy.types.Scene.m3_fuzzy_hit_tests = bpy.props.CollectionProperty(type=M3SimpleGeometricShape)
-    bpy.types.Scene.m3_fuzzy_hit_test_index = bpy.props.IntProperty(update=handleFuzzyHitTestIndexChanged, default=-1)
-    bpy.types.Scene.m3_tight_hit_test = bpy.props.PointerProperty(type=M3SimpleGeometricShape)
-    bpy.types.Mesh.m3_material_name = bpy.props.StringProperty()
-    bpy.types.Mesh.m3_physics_mesh = bpy.props.BoolProperty(default=False, description="Mark mesh to be used for physics shape only (not exported).")
-    bpy.types.Mesh.m3_sign_group = bpy.props.StringProperty()
+    _property(bpy.types.Scene, "m3_animation_index", bpy.props.IntProperty(update=handleAnimationSequenceIndexChange, default=-1))
+    _property(bpy.types.Scene, "m3_animations", bpy.props.CollectionProperty(type=M3Animation))
+    _property(bpy.types.Scene, "m3_material_layer_index", bpy.props.IntProperty())
+    _property(bpy.types.Scene, "m3_material_references", bpy.props.CollectionProperty(type=cm.M3Material))
+    _property(bpy.types.Scene, "m3_standard_materials", bpy.props.CollectionProperty(type=M3StandardMaterial))
+    _property(bpy.types.Scene, "m3_displacement_materials", bpy.props.CollectionProperty(type=M3DisplacementMaterial))
+    _property(bpy.types.Scene, "m3_composite_materials", bpy.props.CollectionProperty(type=M3CompositeMaterial))
+    _property(bpy.types.Scene, "m3_terrain_materials", bpy.props.CollectionProperty(type=M3TerrainMaterial))
+    _property(bpy.types.Scene, "m3_volume_materials", bpy.props.CollectionProperty(type=M3VolumeMaterial))
+    _property(bpy.types.Scene, "m3_volume_noise_materials", bpy.props.CollectionProperty(type=M3VolumeNoiseMaterial))
+    _property(bpy.types.Scene, "m3_creep_materials", bpy.props.CollectionProperty(type=M3CreepMaterial))
+    _property(bpy.types.Scene, "m3_stb_materials", bpy.props.CollectionProperty(type=M3STBMaterial))
+    _property(bpy.types.Scene, "m3_lens_flare_materials", bpy.props.CollectionProperty(type=M3LensFlareMaterial))
+    _property(bpy.types.Scene, "m3_buffer_materials", bpy.props.CollectionProperty(type=M3MaterialNode))
+    _property(bpy.types.Scene, "m3_material_reference_index", bpy.props.IntProperty(default=-1))
+    _property(bpy.types.Scene, "m3_cameras", bpy.props.CollectionProperty(type=M3Camera))
+    _property(bpy.types.Scene, "m3_camera_index", bpy.props.IntProperty(update=handleCameraIndexChanged, default=-1))
+    _property(bpy.types.Scene, "m3_particle_systems", bpy.props.CollectionProperty(type=M3ParticleSystem))
+    _property(bpy.types.Scene, "m3_particle_system_index", bpy.props.IntProperty(update=handleParticleSystemIndexChanged, default=-1))
+    _property(bpy.types.Scene, "m3_ribbons", bpy.props.CollectionProperty(type=M3Ribbon))
+    _property(bpy.types.Scene, "m3_ribbon_index", bpy.props.IntProperty(update=handleRibbonIndexChanged, default=-1))
+    _property(bpy.types.Scene, "m3_forces", bpy.props.CollectionProperty(type=M3Force))
+    _property(bpy.types.Scene, "m3_force_index", bpy.props.IntProperty(update=handleForceIndexChanged, default=-1))
+    _property(bpy.types.Scene, "m3_rigid_bodies", bpy.props.CollectionProperty(type=M3RigidBody))
+    _property(bpy.types.Scene, "m3_rigid_body_index", bpy.props.IntProperty(update=handleRigidBodyIndexChange, default=-1))
+    _property(bpy.types.Scene, "m3_lights", bpy.props.CollectionProperty(type=M3Light))
+    _property(bpy.types.Scene, "m3_light_index", bpy.props.IntProperty(update=handleLightIndexChanged, default=-1))
+    _property(bpy.types.Scene, "m3_billboard_behaviors", bpy.props.CollectionProperty(type=M3BillboardBehavior))
+    _property(bpy.types.Scene, "m3_billboard_behavior_index", bpy.props.IntProperty(update=handleBillboardBehaviorIndexChanged, default=-1))
+    _property(bpy.types.Scene, "m3_ik_chains", bpy.props.CollectionProperty(type=M3InverseKinematicChain))
+    _property(bpy.types.Scene, "m3_ik_chain_index", bpy.props.IntProperty(default=-1, update=handleIkChainIndexChanged))
+    _property(bpy.types.Scene, "m3_turret_behaviors", bpy.props.CollectionProperty(type=M3TurretBehavior))
+    _property(bpy.types.Scene, "m3_turret_behavior_index", bpy.props.IntProperty(default=-1))
+    _property(bpy.types.Scene, "m3_physics_joint_pivots", bpy.props.BoolProperty(options=set(), default=True, update=handlePhysicsJointPivotDisplay))
+    _property(bpy.types.Scene, "m3_physics_joints", bpy.props.CollectionProperty(type=M3PhysicsJoint))
+    _property(bpy.types.Scene, "m3_physics_joint_index", bpy.props.IntProperty(default=-1, update=handlePhysicsJointIndexChanged))
+    _property(bpy.types.Scene, "m3_projections", bpy.props.CollectionProperty(type=cm.M3Projection))
+    _property(bpy.types.Scene, "m3_projection_index", bpy.props.IntProperty(update=cm.handleProjectionIndexChanged, default=-1))
+    _property(bpy.types.Scene, "m3_warps", bpy.props.CollectionProperty(type=M3Warp))
+    _property(bpy.types.Scene, "m3_warp_index", bpy.props.IntProperty(update=handleWarpIndexChanged, default=-1))
+    _property(bpy.types.Scene, "m3_attachment_points", bpy.props.CollectionProperty(type=M3AttachmentPoint))
+    _property(bpy.types.Scene, "m3_attachment_point_index", bpy.props.IntProperty(update=handleAttachmentPointIndexChanged, default=-1))
+    _property(bpy.types.Scene, "m3_export_options", bpy.props.PointerProperty(type=cm.M3ExportOptions))
+    _property(bpy.types.Scene, "m3_import_options", bpy.props.PointerProperty(type=cm.M3ImportOptions))
+    _property(bpy.types.Scene, "m3_bone_visiblity_options", bpy.props.PointerProperty(type=M3BoneVisiblityOptions))
+    _property(bpy.types.Scene, "m3_visibility_test", bpy.props.PointerProperty(type=M3Boundings))
+    _property(bpy.types.Scene, "m3_animation_ids", bpy.props.CollectionProperty(type=M3AnimIdData))
+    _property(bpy.types.Scene, "m3_fuzzy_hit_tests", bpy.props.CollectionProperty(type=M3SimpleGeometricShape))
+    _property(bpy.types.Scene, "m3_fuzzy_hit_test_index", bpy.props.IntProperty(update=handleFuzzyHitTestIndexChanged, default=-1))
+    _property(bpy.types.Scene, "m3_tight_hit_test", bpy.props.PointerProperty(type=M3SimpleGeometricShape))
+    _property(bpy.types.Mesh, "m3_material_name", bpy.props.StringProperty())
+    _property(bpy.types.Mesh, "m3_physics_mesh", bpy.props.BoolProperty(default=False, description="Mark mesh to be used for physics shape only (not exported)."))
+    _property(bpy.types.Mesh, "m3_sign_group", bpy.props.StringProperty())
     bpy.types.TOPBAR_MT_file_import.append(menu_func_import)
     bpy.types.TOPBAR_MT_file_export.append(menu_func_export)
     bpy.types.IMAGE_MT_image.append(menu_func_convertNormalMaps)
-    bpy.types.Bone.m3_bind_scale = bpy.props.FloatVectorProperty(default=(1, 1, 1), size=3)
-    bpy.types.EditBone.m3_bind_scale = bpy.props.FloatVectorProperty(default=(1, 1, 1), size=3)
+    _property(bpy.types.Bone, "m3_bind_scale", bpy.props.FloatVectorProperty(default=(1, 1, 1), size=3))
+    _property(bpy.types.EditBone, "m3_bind_scale", bpy.props.FloatVectorProperty(default=(1, 1, 1), size=3))
 
 
 def unregister():
-    for cls in reversed(classes):
-        bpy.utils.unregister_class(cls)
     bpy.types.TOPBAR_MT_file_import.remove(menu_func_import)
     bpy.types.TOPBAR_MT_file_export.remove(menu_func_export)
     bpy.types.IMAGE_MT_image.remove(menu_func_convertNormalMaps)
+    # Remove pointers and collections before the PropertyGroups they reference.
+    for owner, name in reversed(_registered_properties):
+        delattr(owner, name)
+    _registered_properties.clear()
+    for cls in reversed(classes):
+        bpy.utils.unregister_class(cls)
 
 
 if __name__ == "__main__":

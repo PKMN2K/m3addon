@@ -614,7 +614,8 @@ def createImageObjetForM3MaterialLayer(blenderM3Layer, directoryList):
     if (blenderM3Layer.imagePath == "") or (blenderM3Layer.imagePath is None):
         return None
 
-    imagePath = blenderM3Layer.imagePath
+    # M3 references commonly use Windows separators, even on Linux/macOS.
+    imagePath = blenderM3Layer.imagePath.replace("\\", "/")
     blenderImage: bpy.types.Image = None
 
     if path.isabs(imagePath):
@@ -626,8 +627,8 @@ def createImageObjetForM3MaterialLayer(blenderM3Layer, directoryList):
     if not blenderImage:
         targetList = []
         for x in directoryList:
-            targetList.append(path.join(x, path.basename(imagePath)))
             targetList.append(path.join(x, imagePath))
+            targetList.append(path.join(x, path.basename(imagePath)))
 
         for x in targetList:
             if path.isfile(x):
@@ -648,15 +649,15 @@ def getStandardMaterialOrNull(scene, mesh):
     materialType = materialReference.materialType
     materialIndex = materialReference.materialIndex
     if materialType not in [standardMaterialTypeIndex, compositeMaterialTypeIndex]:
-        print("Material generation is only supported for starard materials, but not for material %s" % m3MaterialFieldNames[materialType])
+        print("Skipping Blender preview for non-standard material %s" % m3MaterialFieldNames[materialType])
         return None
     if materialType == compositeMaterialTypeIndex:
         compositing_material = scene.m3_composite_materials[materialIndex]
         for key in compositing_material.sections.keys():
-            ref = scene.m3_material_references[key]
-            if ref.materialType == standardMaterialTypeIndex:
+            ref = scene.m3_material_references.get(key)
+            if ref and ref.materialType == standardMaterialTypeIndex:
                 return scene.m3_standard_materials[ref.materialIndex]
-            return None
+        return None
     else:
         return scene.m3_standard_materials[materialIndex]
 
@@ -699,10 +700,12 @@ def createTextureNodeForM3MaterialLayer(mesh, tree, blenderM3Layer, directoryLis
 
 def determineTextureDirectoryList(scene):
     textureDirectories = []
-    textureDirectories.append(scene.m3_import_options.rootDirectory)
+    if scene.m3_import_options.rootDirectory:
+        textureDirectories.append(bpy.path.abspath(scene.m3_import_options.rootDirectory))
 
-    if path.isfile(scene.m3_import_options.path):
-        modelDirectory = path.dirname(scene.m3_import_options.path)
+    modelPath = bpy.path.abspath(scene.m3_import_options.path)
+    if path.isfile(modelPath):
+        modelDirectory = path.dirname(modelPath)
         textureDirectories.append(modelDirectory)
     return textureDirectories
 
@@ -713,14 +716,17 @@ def createNormalMapNode(mesh, tree, standardMaterial, directoryList):
     normalTextureNode = createTextureNodeForM3MaterialLayer(mesh, tree, normalLayer, directoryList)
     if normalTextureNode is None:
         return None
-    normalTextureSeparateRGBNode = tree.nodes.new("ShaderNodeSeparateRGB")
-    tree.links.new(normalTextureNode.outputs["Color"], normalTextureSeparateRGBNode.inputs["Image"])
+    # SC2 stores the normal X component in alpha and inverted Y in green.
+    normalTextureNode.image.alpha_mode = 'CHANNEL_PACKED'
+    normalTextureNode.image.colorspace_settings.name = 'Non-Color'
+    normalTextureSeparateRGBNode = tree.nodes.new("ShaderNodeSeparateColor")
+    tree.links.new(normalTextureNode.outputs["Color"], normalTextureSeparateRGBNode.inputs["Color"])
 
     # Invert Green of normal texture
     normalTextureGreenInvertNode = tree.nodes.new("ShaderNodeMath")
     normalTextureGreenInvertNode.operation = "SUBTRACT"
     normalTextureGreenInvertNode.inputs[0].default_value = 1.0
-    tree.links.new(normalTextureSeparateRGBNode.outputs["G"], normalTextureGreenInvertNode.inputs[1])
+    tree.links.new(normalTextureSeparateRGBNode.outputs["Green"], normalTextureGreenInvertNode.inputs[1])
 
     # Bring green of normal texture to range [-0.5,0.5]
     normalTextureGreenSubZeroDotFiveNode = tree.nodes.new("ShaderNodeMath")
@@ -748,7 +754,7 @@ def createNormalMapNode(mesh, tree, standardMaterial, directoryList):
 
     # Bring alpha of normal texture to range [-1,1]
     normalTextureAlphaMul2Node = tree.nodes.new("ShaderNodeMath")
-    normalTextureAlphaMul2Node.operation = "MULTIPLY"
+    normalTextureAlphaMul2Node.operation = "ADD"
     tree.links.new(normalTextureAlphaSubZeroDotFiveNode.outputs["Value"], normalTextureAlphaMul2Node.inputs[0])
     tree.links.new(normalTextureAlphaSubZeroDotFiveNode.outputs["Value"], normalTextureAlphaMul2Node.inputs[1])
 
@@ -778,16 +784,22 @@ def createNormalMapNode(mesh, tree, standardMaterial, directoryList):
     normalTextureNewBlueNode.inputs[1].default_value = 0.5
     tree.links.new(normalTextureNewBluePower2Node.outputs["Value"], normalTextureNewBlueNode.inputs[0])
 
-    normalTextureConvertedNode = tree.nodes.new("ShaderNodeCombineRGB")
-    tree.links.new(normalTextureNode.outputs["Alpha"], normalTextureConvertedNode.inputs["R"])
-    tree.links.new(normalTextureGreenInvertNode.outputs["Value"], normalTextureConvertedNode.inputs["G"])
-    tree.links.new(normalTextureNewBlueNode.outputs["Value"], normalTextureConvertedNode.inputs["B"])
+    normalTextureBlueEncoded = tree.nodes.new("ShaderNodeMath")
+    normalTextureBlueEncoded.operation = "MULTIPLY_ADD"
+    normalTextureBlueEncoded.inputs[1].default_value = 0.5
+    normalTextureBlueEncoded.inputs[2].default_value = 0.5
+    tree.links.new(normalTextureNewBlueNode.outputs["Value"], normalTextureBlueEncoded.inputs[0])
+
+    normalTextureConvertedNode = tree.nodes.new("ShaderNodeCombineColor")
+    tree.links.new(normalTextureNode.outputs["Alpha"], normalTextureConvertedNode.inputs["Red"])
+    tree.links.new(normalTextureGreenInvertNode.outputs["Value"], normalTextureConvertedNode.inputs["Green"])
+    tree.links.new(normalTextureBlueEncoded.outputs["Value"], normalTextureConvertedNode.inputs["Blue"])
 
     normalMapNode = tree.nodes.new('ShaderNodeNormalMap')
     normalMapNode.space = "TANGENT"
     normalMapNode.inputs["Strength"].default_value = 0.5
-    normalMapNode.uv_map = convertM3UVSourceValueToUVLayerName(mesh, normalLayer.uvSource)
-    tree.links.new(normalTextureConvertedNode.outputs["Image"], normalMapNode.inputs["Color"])
+    normalMapNode.uv_map = convertM3UVSourceValueToUVLayerName(mesh, normalLayer.uvSource) or ""
+    tree.links.new(normalTextureConvertedNode.outputs["Color"], normalMapNode.inputs["Color"])
 
     return normalMapNode
 
@@ -845,9 +857,9 @@ def createCyclesMaterialForMeshObject(scene, meshObject):
 
     specularTextureNode = createTextureNodeForM3MaterialLayer(mesh, tree, specularLayer, directoryList)
 
-    glossyShaderNode.inputs["Roughness"].default_value = 0.2
     if specularTextureNode is not None:
-        glossyShaderNode = tree.nodes.new("ShaderNodeBsdfGlossy")
+        glossyShaderNode = tree.nodes.new("ShaderNodeBsdfAnisotropic")
+        glossyShaderNode.inputs["Roughness"].default_value = 0.2
         glossyShaderNode.distribution = "BECKMANN"
         if normalMapNode is not None:
             tree.links.new(normalMapNode.outputs["Normal"], glossyShaderNode.inputs["Normal"])
@@ -858,8 +870,6 @@ def createCyclesMaterialForMeshObject(scene, meshObject):
         tree.links.new(finalShaderOutputSocket, mixShaderNode.inputs[1])
         tree.links.new(glossyShaderNode.outputs["BSDF"], mixShaderNode.inputs[2])
         finalShaderOutputSocket = mixShaderNode.outputs["Shader"]
-    else:
-        glossyShaderNode.inputs["Specular"].default_value = 0.1
 
     emissiveLayer = standardMaterial.layers[getLayerNameFromFieldName("emissiveLayer")]
     emissiveTextureNode = createTextureNodeForM3MaterialLayer(mesh, tree, emissiveLayer, directoryList)
@@ -885,15 +895,15 @@ def createCyclesMaterialForMeshObject(scene, meshObject):
         if alphaLayer.colorChannelSetting == colorChannelSettingA:
             tree.links.new(alphaTextureNode.outputs["Alpha"], mixShaderNode.inputs["Fac"])
         else:
-            separateRGBNode = tree.nodes.new("ShaderNodeSeparateRGB")
-            tree.links.new(alphaTextureNode.outputs["Color"], separateRGBNode.inputs["Image"])
+            separateRGBNode = tree.nodes.new("ShaderNodeSeparateColor")
+            tree.links.new(alphaTextureNode.outputs["Color"], separateRGBNode.inputs["Color"])
 
             if alphaLayer.colorChannelSetting == colorChannelSettingR:
-                tree.links.new(separateRGBNode.outputs["R"], mixShaderNode.inputs["Fac"])
+                tree.links.new(separateRGBNode.outputs["Red"], mixShaderNode.inputs["Fac"])
             elif alphaLayer.colorChannelSetting == colorChannelSettingG:
-                tree.links.new(separateRGBNode.outputs["G"], mixShaderNode.inputs["Fac"])
+                tree.links.new(separateRGBNode.outputs["Green"], mixShaderNode.inputs["Fac"])
             elif alphaLayer.colorChannelSetting == colorChannelSettingB:
-                tree.links.new(separateRGBNode.outputs["B"], mixShaderNode.inputs["Fac"])
+                tree.links.new(separateRGBNode.outputs["Blue"], mixShaderNode.inputs["Fac"])
             else:
                 raise Exception("alpha texture setting not handled properly earilier")
         finalShaderOutputSocket = mixShaderNode.outputs["Shader"]
@@ -905,8 +915,7 @@ def createCyclesMaterialForMeshObject(scene, meshObject):
     layoutInputNodesOf(tree)
 
     # Remove old materials:
-    while len(mesh.materials) > 0:
-        mesh.materials.pop(0, update_data=True)
+    mesh.materials.clear()
 
     mesh.materials.append(realMaterial)
 
@@ -1041,10 +1050,8 @@ def layoutInputNodesOf(tree):
 
 
 def createBlenderMaterialForMeshObject(scene, meshObject):
-    if scene.render.engine != 'BLENDER_EEVEE':
-        scene.render.engine = 'BLENDER_EEVEE'
+    # The node tree is shared by EEVEE Next and Cycles. Keep the user's engine.
     im.material.createMaterialForMesh(scene, meshObject.data)
-    # createCyclesMaterialForMeshObject(scene, meshObject)
 
 
 def createBlenderMaterialsFromM3Materials(scene):
@@ -1588,8 +1595,14 @@ def typeIdOfObject(obj):
         raise Exception("Can't determine type id for type %s yet" % objectType)
 
 
+def animationActionName(ob, sequenceName):
+    # Match the prefix used by the sequence controls, including on named rigs.
+    prefix = "Scene" if isinstance(ob, bpy.types.Scene) else "Armature Object"
+    return prefix + sequenceName
+
+
 def getOrCreateDefaultActionFor(ob):
-    if ob.animation_data is not None:
+    if ob.animation_data is None:
         ob.animation_data_create()
 
     actionName = "DEFAULTS_FOR_" + ob.name

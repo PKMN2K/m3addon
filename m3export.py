@@ -196,6 +196,8 @@ class Exporter:
         if animationExportAmount == shared.exportAmountAllAnimations:
             self.animationIndicesToExport = range(len(scene.m3_animations))
         elif animationExportAmount == shared.exportAmountCurrentAnimation:
+            if scene.m3_animation_index not in range(len(scene.m3_animations)):
+                raise ExportError("Select an M3 animation sequence before exporting the current animation.")
             self.animationIndicesToExport = [scene.m3_animation_index]
         elif animationExportAmount == shared.exportAmountNoAnimations:
             self.animationIndicesToExport = []
@@ -321,8 +323,8 @@ class Exporter:
                 self.restPositionsOfExportedBones.append(absRestPosMatrix.translation.copy())
                 if not blenderBone.use_inherit_rotation:
                     raise ExportError("The setting inhertRotation=false of bone %s is not exportable!" % boneName)
-                if not blenderBone.use_inherit_scale:
-                    raise ExportError("The setting inhertScale=false of bone %s is not exportable!" % boneName)
+                if blenderBone.inherit_scale in {"NONE", "NONE_LEGACY"}:
+                    raise ExportError("The setting inheritScale=false of bone %s is not exportable!" % boneName)
 
                 if blenderBone.parent is not None:
                     bone.parent = self.boneNameToBoneIndexMap[blenderBone.parent.name]
@@ -605,7 +607,7 @@ class Exporter:
             mesh.calc_loop_triangles()
             if len(mesh.loop_triangles) > 0 and not mesh.m3_physics_mesh:
                 nonEmptyMeshObjects.append(meshObject)
-            uvCoordinatesPerVertex = max(uvCoordinatesPerVertex, len(mesh.uv_layers))
+                uvCoordinatesPerVertex = max(uvCoordinatesPerVertex, len(mesh.uv_layers))
 
         model.setNamedBit("flags", "hasMesh", len(nonEmptyMeshObjects) > 0)
         model.boundings = self.createAlmostEmptyBoundingsWithRadius(2.0)
@@ -636,7 +638,7 @@ class Exporter:
         for meshObjectToCheck in nonEmptyMeshObjects:
             meshToCheck: bpy.types.Mesh = meshObjectToCheck.data
 
-            for vertexColorLayer in meshToCheck.vertex_colors:
+            for vertexColorLayer in meshToCheck.color_attributes:
                 vertexColorLayerName = vertexColorLayer.name
                 if vertexColorLayerName == rgbColorChannelName:
                     exportVertexRGBA = True
@@ -656,19 +658,13 @@ class Exporter:
             mesh: bpy.types.Mesh = meshObject.data
             print("Exporting mesh object %s" % meshObject.name)
 
-            signGroup = mesh.polygon_layers_int.get("m3sign") or mesh.polygon_layers_int.new(name="m3sign")
-
-            if bpy.ops.object.mode_set.poll():
-                bpy.ops.object.mode_set(mode='OBJECT')
-            bpy.ops.object.select_all(action='DESELECT')
-            self.scene.view_layers[0].objects.active = meshObject
-            meshObject.select_set(True)
-            bpy.ops.object.duplicate()
-            meshObjectCopy = self.scene.view_layers[0].objects.active
-            bpy.ops.object.modifier_apply(modifier='EdgeSplit')
-            mesh = meshObjectCopy.data
-            meshObject = meshObjectCopy
-            mesh.update()
+            # Use the original bind mesh. Blender 4.3 exposes split normals for
+            # each corner, so sharp edges require no scene duplication or deletion.
+            signGroup = mesh.attributes.get("m3sign")
+            if signGroup and (signGroup.domain != 'FACE' or signGroup.data_type != 'INT'):
+                raise ExportError(f"{mesh.name}: m3sign must be an integer face attribute.")
+            if not mesh.uv_layers:
+                raise ExportError(f"Add a UV map to {meshObject.name} before exporting.")
 
             materialReferenceIndex = self.materialNameToNewReferenceIndexMap.get(mesh.m3_material_name)
             if materialReferenceIndex is None:
@@ -678,29 +674,23 @@ class Exporter:
             staticMeshBoneName = "StaticMesh"
             boneNameToBoneLookupIndexMap = {}
             boneNamesOfArmature = set()
-            if len(meshObject.modifiers) == 0:
-                pass
-            elif len(meshObject.modifiers) == 1 and (meshObject.modifiers[0].type == "ARMATURE"):
-                modifier = meshObject.modifiers[0]
-                armatureObject = modifier.object
-                if armatureObject is not None:
-                    armature = armatureObject.data
-                    for blenderBoneIndex, blenderBone in enumerate(armature.bones):
-                        boneNamesOfArmature.add(blenderBone.name)
-            else:
-                raise ExportError("The mesh %s has invalid modifiers: Mesh must have no modifiers except single one for the armature and one for edge split." % meshObject.name)
+            armatures = [mod for mod in meshObject.modifiers if mod.type == 'ARMATURE']
+            if len(armatures) > 1 or any(mod.type not in {'ARMATURE', 'EDGE_SPLIT'} for mod in meshObject.modifiers):
+                raise ExportError(f"Apply other modifiers on {meshObject.name} before exporting. Only one armature and edge splits are supported.")
+            if armatures and armatures[0].object:
+                boneNamesOfArmature.update(armatures[0].object.data.bones.keys())
             objectToWorldMatrix = meshObject.matrix_world
+            normalMatrix = objectToWorldMatrix.to_3x3().inverted_safe().transposed()
+            # Lazy allocation of the deform layer can invalidate POINT attribute
+            # handles when Blender first accesses vertex.groups on a static mesh.
+            def readColors(name):
+                layer = mesh.color_attributes.get(name)
+                if layer is None:
+                    return None, False
+                return [tuple(v.color) for v in layer.data], layer.domain == 'POINT'
 
-            vertexColor = mesh.vertex_colors.get(rgbColorChannelName)
-            if vertexColor is not None:
-                vertexColorData = vertexColor.data
-            else:
-                vertexColorData = None
-            vertexAlpha = mesh.vertex_colors.get(alphaColorChannelName)
-            if vertexAlpha is not None:
-                vertexAlphaData = vertexAlpha.data
-            else:
-                vertexAlphaData = None
+            vertexColor, colorPerPoint = readColors(rgbColorChannelName)
+            vertexAlpha, alphaPerPoint = readColors(alphaColorChannelName)
 
             firstFaceVertexIndexIndex = len(division.faces)
             firstVertexIndexIndex = len(m3Vertices)
@@ -749,7 +739,8 @@ class Exporter:
                 tx = (deltaV2 * e1x - deltaV1 * e2x)
                 ty = (deltaV2 * e1y - deltaV1 * e2y)
                 tz = (deltaV2 * e1z - deltaV1 * e2z)
-                tx, ty, tz = normalize(tx, ty, tz)
+                tangent = objectToWorldMatrix.to_3x3() @ mathutils.Vector((tx, ty, tz))
+                tx, ty, tz = normalize(*tangent)
 
                 for faceRelativeVertexIndex, vertIndex in enumerate(tri.vertices):
                     blenderVertex = mesh.vertices[vertIndex]
@@ -796,12 +787,6 @@ class Exporter:
                         roundedWeightSum = newRoundedWeithSum
                         roundedWeightLookupIndexPairs.append((roundedWeight, lookupIndex))
 
-                    weightIndex = 0
-                    for roundedWeight, lookupIndex in roundedWeightLookupIndexPairs:
-                        setattr(m3Vertex, "boneWeight%d" % weightIndex, roundedWeight)
-                        setattr(m3Vertex, "boneLookupIndex%d" % weightIndex, lookupIndex)
-                        weightIndex += 1
-
                     isStaticVertex = (len(roundedWeightLookupIndexPairs) == 0)
                     if isStaticVertex:
                         staticMeshBoneIndex = self.boneNameToBoneIndexMap.get(staticMeshBoneName)
@@ -819,6 +804,10 @@ class Exporter:
                         bone.setNamedBit("flags", "skinned", True)
                         roundedWeightLookupIndexPairs.append((255, staticMeshBoneLookupIndex))
 
+                    for slot, (weight, lookupIndex) in enumerate(roundedWeightLookupIndexPairs):
+                        setattr(m3Vertex, "boneWeight%d" % slot, weight)
+                        setattr(m3Vertex, "boneLookupIndex%d" % slot, lookupIndex)
+
                     usedBoneWeightSlots = len(roundedWeightLookupIndexPairs)
                     if usedBoneWeightSlots > numberOfBoneWeightPairsPerVertex:
                         numberOfBoneWeightPairsPerVertex = usedBoneWeightSlots
@@ -832,9 +821,11 @@ class Exporter:
                         else:
                             setattr(m3Vertex, m3AttributeName, self.createM3UVVector(0.0, 0.0))
 
-                    m3Vertex.normal = self.blenderVector3ToVector3As3Fixed8(blenderVertex.normal)
+                    loopIndex = tri.loops[faceRelativeVertexIndex]
+                    normal = normalMatrix @ mesh.corner_normals[loopIndex].vector
+                    m3Vertex.normal = self.blenderVector3ToVector3As3Fixed8(normal.normalized())
 
-                    if signGroup.data[tri.polygon_index].value == 1:
+                    if signGroup is not None and signGroup.data[tri.polygon_index].value == 1:
                         m3Vertex.sign = 1.0
                         m3Vertex.tangent.x = -tx
                         m3Vertex.tangent.y = -ty
@@ -845,24 +836,18 @@ class Exporter:
                         m3Vertex.tangent.y = ty
                         m3Vertex.tangent.z = tz
 
-                    # TODO: unsure if this actually works as intended.. find a model for test
-                    red = 1.0
-                    green = 1.0
-                    blue = 1.0
-                    alpha = 1.0
                     if exportVertexRGBA:
-                        if vertexColorData is not None:
-                            blenderColor = vertexColorData[tri.loops[faceRelativeVertexIndex]].color
-                            red = blenderColor[0]
-                            green = blenderColor[1]
-                            blue = blenderColor[2]
-                        if vertexAlphaData is not None:
-                            blenderColor = vertexAlphaData[tri.loops[faceRelativeVertexIndex]].color
-                            alpha = (blenderColor[0] + blenderColor[1] + blenderColor[2]) / 3.0
+                        red = green = blue = alpha = 1.0
+                        if vertexColor is not None:
+                            index = vertIndex if colorPerPoint else loopIndex
+                            red, green, blue, alpha = vertexColor[index]
+                        if vertexAlpha is not None:
+                            index = vertIndex if alphaPerPoint else loopIndex
+                            alpha = sum(vertexAlpha[index][:3]) / 3.0
                         m3Vertex.color = self.createColor(red, green, blue, alpha)
 
                     v = m3Vertex
-                    vertexIdList = []
+                    vertexIdList = [v.sign]
                     vertexIdList.extend((v.position.x, v.position.y, v.position.z))
                     vertexIdList.extend((v.boneWeight0, v.boneWeight1, v.boneWeight2, v.boneWeight3))
                     vertexIdList.extend((v.boneLookupIndex0, v.boneLookupIndex1, v.boneLookupIndex2, v.boneLookupIndex3))
@@ -908,8 +893,6 @@ class Exporter:
             m3Object.materialReferenceIndex = materialReferenceIndex
 
             division.objects.append(m3Object)
-
-            bpy.ops.object.delete()
 
         numberOfBonesToCheckForSkin = 0
         for boneIndex, bone in enumerate(model.bones):
@@ -2326,7 +2309,7 @@ class Exporter:
             animation = self.scene.m3_animations[animationIndex]
             action = None
             if animationData is not None:
-                action = bpy.data.actions[ob.name + animation.name] if ob.name + animation.name in bpy.data.actions else None
+                action = bpy.data.actions.get(shared.animationActionName(ob, animation.name))
             animationActionTuples.append((animation, action))
 
         return animationActionTuples
@@ -2794,10 +2777,11 @@ def export(scene: bpy.types.Scene, operator: bpy.types.Operator, filename):
 
     tmp_anim_index = scene.m3_animation_index
     tmp_anim_frame = scene.frame_current
+    tmp_subframe = scene.frame_subframe
 
     try:
         start_time = time.time()
-        exporter.export(filename)
+        exporter.export(bpy.path.abspath(filename))
         end_time = time.time()
         print(-(start_time - end_time))
         return {'FINISHED'}
@@ -2811,5 +2795,5 @@ def export(scene: bpy.types.Scene, operator: bpy.types.Operator, filename):
         # restore animation selection
         if scene.m3_animation_index != tmp_anim_index:
             scene.m3_animation_index = tmp_anim_index
-        scene.frame_current = tmp_anim_frame
+        scene.frame_set(tmp_anim_frame, subframe=tmp_subframe)
     return {'CANCELLED'}
